@@ -156,12 +156,16 @@ object Prefs {
         stDir: String,
         backupDir: String,
         mode: String,
+        localMode: String = mode,
         useGitPush: Boolean = true,
         scheduleLocalOnly: Boolean = false,
         scheduleMode: String = mode,
+        keepLocalSecrets: Boolean = false,
         keepRemote: Int,
+        keepGitCommits: Int = 10,
         keepLocal: Int,
-        minutes: Int
+        minutes: Int,
+        localMinutes: Int = 60
     ) {
         sp(ctx).edit()
             .putString("repo", repo)
@@ -170,12 +174,16 @@ object Prefs {
             .putString("stDir", stDir)
             .putString("backupDir", backupDir)
             .putString("mode", mode)
+            .putString("localMode", localMode)
             .putBoolean("useGitPush", useGitPush)
             .putBoolean("scheduleLocalOnly", scheduleLocalOnly)
             .putString("scheduleMode", scheduleMode)
+            .putBoolean("keepLocalSecrets", keepLocalSecrets)
             .putInt("keepRemote", keepRemote)
+            .putInt("keepGitCommits", keepGitCommits)
             .putInt("keepLocal", keepLocal)
             .putInt("minutes", minutes)
+            .putInt("localMinutes", localMinutes)
             .apply()
     }
 
@@ -192,10 +200,13 @@ object Prefs {
     }
 
     fun mode(ctx: Context) = sp(ctx).getString("mode", "slim") ?: "slim"
+    fun localMode(ctx: Context) = sp(ctx).getString("localMode", mode(ctx)) ?: "slim"
     fun useGitPush(ctx: Context) = sp(ctx).getBoolean("useGitPush", true)
     fun scheduleLocalOnly(ctx: Context) = sp(ctx).getBoolean("scheduleLocalOnly", false)
     fun scheduleMode(ctx: Context) = sp(ctx).getString("scheduleMode", mode(ctx)) ?: "slim"
+    fun keepLocalSecrets(ctx: Context) = sp(ctx).getBoolean("keepLocalSecrets", false)
     fun keepRemote(ctx: Context) = sp(ctx).getInt("keepRemote", 5)
+    fun keepGitCommits(ctx: Context) = sp(ctx).getInt("keepGitCommits", 10)
     fun keepLocal(ctx: Context) = sp(ctx).getInt("keepLocal", 10)
 
     fun minutes(ctx: Context): Int {
@@ -206,6 +217,8 @@ object Prefs {
             (sp.getInt("hours", 24) * 60).coerceAtLeast(15)
         }
     }
+
+    fun localMinutes(ctx: Context): Int = sp(ctx).getInt("localMinutes", 60).coerceAtLeast(15)
 
     fun isDark(ctx: Context): Boolean = sp(ctx).getBoolean("isDark", true)
     fun setDark(ctx: Context, dark: Boolean) {

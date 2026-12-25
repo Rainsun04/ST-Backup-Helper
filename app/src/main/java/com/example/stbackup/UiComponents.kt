@@ -539,6 +539,7 @@ fun BackupsTab(
     uploadProgressInfo: UploadProgressInfo?,
     githubConfigured: Boolean,
     useGitPush: Boolean,
+    keepLocalSecrets: Boolean,
     backupDirLabel: String,
     localFiles: List<File>,
     remoteGroups: List<BackupGroup>,
@@ -631,7 +632,7 @@ fun BackupsTab(
                     enabled = !busy,
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(10.dp)
-                ) { Text("📦 仅本地打包备份（不上传）") }
+                ) { Text(if (keepLocalSecrets) "📦 仅本地打包备份（保留密钥）" else "📦 仅本地打包备份（不上传）") }
             }
 
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -927,25 +928,32 @@ fun BackupsTab(
 fun SettingsTab(
     mode: String,
     onModeChange: (String) -> Unit,
+    localMode: String,
+    onLocalModeChange: (String) -> Unit,
     useGitPush: Boolean,
     onUseGitPushChange: (Boolean) -> Unit,
+    keepLocalSecrets: Boolean,
+    onKeepLocalSecretsChange: (Boolean) -> Unit,
     keepLocalStr: String,
     onKeepLocalChange: (String) -> Unit,
     keepRemoteStr: String,
     onKeepRemoteChange: (String) -> Unit,
+    keepGitStr: String,
+    onKeepGitChange: (String) -> Unit,
     minutesStr: String,
     onMinutesChange: (String) -> Unit,
-    scheduleLocalOnly: Boolean,
-    onScheduleLocalOnlyChange: (Boolean) -> Unit,
-    scheduleMode: String,
-    onScheduleModeChange: (String) -> Unit,
-    scheduleMsg: String?,
+    localMinutesStr: String,
+    onLocalMinutesChange: (String) -> Unit,
+    cloudScheduleMsg: String?,
+    localScheduleMsg: String?,
     termuxChannelStatus: String,
     busy: Boolean,
     logs: List<String>,
     onSave: () -> Unit,
-    onSetSchedule: () -> Unit,
-    onCancelSchedule: () -> Unit,
+    onSetCloudSchedule: () -> Unit,
+    onCancelCloudSchedule: () -> Unit,
+    onSetLocalSchedule: () -> Unit,
+    onCancelLocalSchedule: () -> Unit,
     onClearLogs: () -> Unit,
     currentVersion: String,
     latestRelease: AppReleaseInfo?,
@@ -957,14 +965,57 @@ fun SettingsTab(
     val surface = MaterialTheme.colorScheme.surface
     val onSurface = MaterialTheme.colorScheme.onSurface
     val variant = MaterialTheme.colorScheme.onSurfaceVariant
+    var settingsSavedMsg by remember { mutableStateOf<String?>(null) }
+    val settingsCtx = LocalContext.current
 
+    // 1. 云端备份设置
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = surface)
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("⏰ 定时自动备份（精确到分钟）", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = onSurface)
+            Text("☁️ 云端备份设置", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = onSurface)
+            Text("云端打包模式（自动排除并脱敏密钥）", fontSize = 12.sp, color = variant)
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                ModeChip("核心聊天", mode == "core") { onModeChange("core") }
+                ModeChip("精简（推荐）", mode == "slim") { onModeChange("slim") }
+                ModeChip("完整", mode == "full") { onModeChange("full") }
+            }
+            Text(
+                when (mode) {
+                    "core" -> "仅保留聊天记录、角色卡、世界书、预设与 config.yaml；跳过大图/背景/插件/音视频。"
+                    "slim" -> "跳过音视频、附件、向量缓存；保留聊天、预设、世界书、美化与插件。"
+                    else -> "包含媒体附件；体积较大，建议配合 Git 增量使用。"
+                },
+                fontSize = 11.sp,
+                color = variant
+            )
+            Text("云端上传方式", fontSize = 12.sp, color = variant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ModeChip("Termux Git 增量（推荐）", useGitPush) { onUseGitPushChange(true) }
+                ModeChip("分卷 ZIP 上传", !useGitPush) { onUseGitPushChange(false) }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                OutlinedTextField(
+                    value = keepGitStr,
+                    onValueChange = onKeepGitChange,
+                    label = { Text("Git 提交显示条数") },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    singleLine = true
+                )
+                OutlinedTextField(
+                    value = keepRemoteStr,
+                    onValueChange = onKeepRemoteChange,
+                    label = { Text("ZIP 保留组数") },
+                    modifier = Modifier.weight(1f),
+                    shape = RoundedCornerShape(12.dp),
+                    singleLine = true
+                )
+            }
+            HorizontalDivider(color = variant.copy(alpha = 0.2f))
+            Text("⏰ 云端定时自动备份", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = onSurface)
             Text(
                 termuxChannelStatus,
                 fontSize = 11.sp,
@@ -973,7 +1024,7 @@ fun SettingsTab(
             OutlinedTextField(
                 value = minutesStr,
                 onValueChange = onMinutesChange,
-                label = { Text("间隔分钟数（最小15分钟）") },
+                label = { Text("定时间隔（分钟，最小15）") },
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(12.dp),
                 singleLine = true
@@ -986,98 +1037,105 @@ fun SettingsTab(
                 PresetChip("24小时") { onMinutesChange("1440") }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeChip("定时同步云端", !scheduleLocalOnly) { onScheduleLocalOnlyChange(false) }
-                ModeChip("仅定时备份到本地", scheduleLocalOnly) { onScheduleLocalOnlyChange(true) }
-            }
-            Text("定时打包模式", fontSize = 12.sp, color = variant)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ModeChip("核心聊天", scheduleMode == "core") { onScheduleModeChange("core") }
-                ModeChip("精简（推荐）", scheduleMode == "slim") { onScheduleModeChange("slim") }
-                ModeChip("完整", scheduleMode == "full") { onScheduleModeChange("full") }
-            }
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
-                    onClick = onSetSchedule,
+                    onClick = onSetCloudSchedule,
                     enabled = !busy,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp)
-                ) { Text("开启定时") }
+                ) { Text("开启云端定时") }
                 OutlinedButton(
-                    onClick = onCancelSchedule,
+                    onClick = onCancelCloudSchedule,
                     enabled = !busy,
                     modifier = Modifier.weight(1f),
                     shape = RoundedCornerShape(10.dp)
-                ) { Text("取消定时") }
+                ) { Text("取消云端定时") }
             }
-            if (!scheduleMsg.isNullOrBlank()) {
+            if (!cloudScheduleMsg.isNullOrBlank()) {
                 Text(
-                    scheduleMsg,
+                    cloudScheduleMsg,
                     fontSize = 12.sp,
-                    color = if (scheduleMsg.startsWith("✅")) PrimaryBlue else MaterialTheme.colorScheme.error
+                    color = if (cloudScheduleMsg.startsWith("✅")) PrimaryBlue else MaterialTheme.colorScheme.error
                 )
             }
-            Text(
-                if (scheduleLocalOnly) "已选“仅定时备份到本地”：只打包单文件 zip 存在本地，不上传 GitHub。"
-                else "未配 GitHub 时只做本地备份；配了 GitHub 会按下方方式自动上传。",
-                fontSize = 11.sp,
-                color = variant
-            )
         }
     }
 
+    // 2. 本地备份设置
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = RoundedCornerShape(18.dp),
         colors = CardDefaults.cardColors(containerColor = surface)
     ) {
         Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("🧩 打包与保留策略", fontWeight = FontWeight.Bold, fontSize = 15.sp, color = onSurface)
-            Text("打包模式", fontSize = 13.sp, color = variant)
+            Text("📱 本地备份设置", fontWeight = FontWeight.Bold, fontSize = 16.sp, color = onSurface)
+            Text("本地打包模式", fontSize = 12.sp, color = variant)
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                ModeChip("核心聊天", mode == "core") { onModeChange("core") }
-                ModeChip("精简（推荐）", mode == "slim") { onModeChange("slim") }
-                ModeChip("完整", mode == "full") { onModeChange("full") }
+                ModeChip("核心聊天", localMode == "core") { onLocalModeChange("core") }
+                ModeChip("精简（推荐）", localMode == "slim") { onLocalModeChange("slim") }
+                ModeChip("完整", localMode == "full") { onLocalModeChange("full") }
+            }
+            Text("本地备份密钥策略", fontSize = 12.sp, color = variant)
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                ModeChip("排除密钥（安全）", !keepLocalSecrets) { onKeepLocalSecretsChange(false) }
+                ModeChip("本地保留密钥", keepLocalSecrets) { onKeepLocalSecretsChange(true) }
             }
             Text(
-                when (mode) {
-                    "core" -> "仅保留聊天记录、角色卡、世界书、预设与 config.yaml；跳过大图/背景/插件/音视频，体积最小。"
-                    "slim" -> "跳过音视频、附件、向量缓存；保留聊天、预设、世界书、美化、柏宝书摘要记忆。"
-                    else -> "包含媒体附件；本地保存仍为单文件，云端上传时超30MB自动分卷。"
-                },
+                if (keepLocalSecrets) "本地打包与本地定时会保留 secrets*.json 与插件密钥，方便换机。"
+                else "本地备份也会自动排除 secrets*.json 与插件副 API 密钥。",
                 fontSize = 11.sp,
                 color = variant
             )
-            Text("云端上传方式", fontSize = 13.sp, color = variant)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                ModeChip("Termux Git 增量（推荐）", useGitPush) { onUseGitPushChange(true) }
-                ModeChip("分卷 ZIP 上传", !useGitPush) { onUseGitPushChange(false) }
-            }
-            Text(
-                if (useGitPush) "通过 Termux 执行 git commit & push，每次仅传变动文件，适合大体积仓库。"
-                else "打包为 zip 后按 30MB 分卷通过 GitHub API 上传。",
-                fontSize = 11.sp,
-                color = variant
+            OutlinedTextField(
+                value = keepLocalStr,
+                onValueChange = onKeepLocalChange,
+                label = { Text("本地保留份数") },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true
             )
+            HorizontalDivider(color = variant.copy(alpha = 0.2f))
+            Text("⏰ 本地定时自动备份（不上传）", fontWeight = FontWeight.SemiBold, fontSize = 14.sp, color = onSurface)
+            Text(
+                termuxChannelStatus,
+                fontSize = 11.sp,
+                color = if (termuxChannelStatus.startsWith("✅")) PrimaryBlue else if (termuxChannelStatus.startsWith("❌")) MaterialTheme.colorScheme.error else variant
+            )
+            OutlinedTextField(
+                value = localMinutesStr,
+                onValueChange = onLocalMinutesChange,
+                label = { Text("本地定时间隔（分钟，最小15）") },
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(12.dp),
+                singleLine = true
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                PresetChip("15分") { onLocalMinutesChange("15") }
+                PresetChip("30分") { onLocalMinutesChange("30") }
+                PresetChip("1小时") { onLocalMinutesChange("60") }
+                PresetChip("6小时") { onLocalMinutesChange("360") }
+                PresetChip("24小时") { onLocalMinutesChange("1440") }
+            }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                OutlinedTextField(
-                    value = keepLocalStr,
-                    onValueChange = onKeepLocalChange,
-                    label = { Text("本地保留份数") },
+                Button(
+                    onClick = onSetLocalSchedule,
+                    enabled = !busy,
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    singleLine = true
-                )
-                OutlinedTextField(
-                    value = keepRemoteStr,
-                    onValueChange = onKeepRemoteChange,
-                    label = { Text("云端保留组数") },
+                    shape = RoundedCornerShape(10.dp)
+                ) { Text("开启本地定时") }
+                OutlinedButton(
+                    onClick = onCancelLocalSchedule,
+                    enabled = !busy,
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
-                    singleLine = true
+                    shape = RoundedCornerShape(10.dp)
+                ) { Text("取消本地定时") }
+            }
+            if (!localScheduleMsg.isNullOrBlank()) {
+                Text(
+                    localScheduleMsg,
+                    fontSize = 12.sp,
+                    color = if (localScheduleMsg.startsWith("✅")) PrimaryBlue else MaterialTheme.colorScheme.error
                 )
             }
-            var settingsSavedMsg by remember { mutableStateOf<String?>(null) }
-            val settingsCtx = LocalContext.current
             Button(
                 onClick = {
                     onSave()
@@ -1087,7 +1145,7 @@ fun SettingsTab(
                 enabled = !busy,
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(10.dp)
-            ) { Text("保存设置") }
+            ) { Text("保存全部设置") }
             if (!settingsSavedMsg.isNullOrBlank()) {
                 Text(settingsSavedMsg!!, fontSize = 12.sp, color = PrimaryBlue)
             }

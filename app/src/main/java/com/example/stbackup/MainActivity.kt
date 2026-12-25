@@ -92,13 +92,18 @@ fun BackupScreen(
     var stDir by remember { mutableStateOf(Prefs.stDir(ctx)) }
     var backupDir by remember { mutableStateOf(Prefs.backupDir(ctx)) }
     var mode by remember { mutableStateOf(Prefs.mode(ctx)) }
+    var localMode by remember { mutableStateOf(Prefs.localMode(ctx)) }
     var useGitPush by remember { mutableStateOf(Prefs.useGitPush(ctx)) }
     var scheduleLocalOnly by remember { mutableStateOf(Prefs.scheduleLocalOnly(ctx)) }
     var scheduleMode by remember { mutableStateOf(Prefs.scheduleMode(ctx)) }
-    var scheduleMsg by remember { mutableStateOf<String?>(null) }
+    var keepLocalSecrets by remember { mutableStateOf(Prefs.keepLocalSecrets(ctx)) }
+    var cloudScheduleMsg by remember { mutableStateOf<String?>(null) }
+    var localScheduleMsg by remember { mutableStateOf<String?>(null) }
     var keepRemoteStr by remember { mutableStateOf(Prefs.keepRemote(ctx).toString()) }
+    var keepGitStr by remember { mutableStateOf(Prefs.keepGitCommits(ctx).toString()) }
     var keepLocalStr by remember { mutableStateOf(Prefs.keepLocal(ctx).toString()) }
     var minutesStr by remember { mutableStateOf(Prefs.minutes(ctx).toString()) }
+    var localMinutesStr by remember { mutableStateOf(Prefs.localMinutes(ctx).toString()) }
 
     var hasStoragePerm by remember { mutableStateOf(hasStoragePermission(ctx)) }
     var hasTermuxPerm by remember { mutableStateOf(hasTermuxPermission(ctx)) }
@@ -168,21 +173,30 @@ fun BackupScreen(
     }
 
     suspend fun checkAutoStatus(dirPath: String) {
-        val autoStatusFile = File(normalizeBackupDir(dirPath), "auto_status.txt")
-        if (!autoStatusFile.exists()) return
-        val autoMsg = withContext(Dispatchers.IO) { runCatching { autoStatusFile.readText().trim() }.getOrDefault("") }
-        autoStatusFile.delete()
-        if (autoMsg.isNotBlank()) {
-            appendLog("定时任务结果: $autoMsg")
-            if (autoMsg.startsWith("AUTO_FAIL")) {
-                val errTxt = autoMsg.removePrefix("AUTO_FAIL").trim()
-                alertError = "❌ 后台定时备份失败\n$errTxt"
-                UploadNotifier.showDone(ctx, "ST 定时备份失败", errTxt.take(80), isError = true)
-            } else {
-                val okTxt = autoMsg.removePrefix("AUTO_OK").trim()
-                recordSuccess("定时备份")
-                alertSuccess = "✅ 后台定时备份已完成\n$okTxt"
-                UploadNotifier.showDone(ctx, "ST 定时备份成功", okTxt.take(80), isError = false)
+        val normDir = normalizeBackupDir(dirPath)
+        val statusFiles = listOf("auto_status_cloud.txt", "auto_status_local.txt", "auto_status.txt")
+        for (fileName in statusFiles) {
+            val autoStatusFile = File(normDir, fileName)
+            if (!autoStatusFile.exists()) continue
+            val autoMsg = withContext(Dispatchers.IO) { runCatching { autoStatusFile.readText().trim() }.getOrDefault("") }
+            autoStatusFile.delete()
+            if (autoMsg.isNotBlank()) {
+                val tag = when (fileName) {
+                    "auto_status_cloud.txt" -> "云端定时"
+                    "auto_status_local.txt" -> "本地定时"
+                    else -> "定时任务"
+                }
+                appendLog("${tag}结果: $autoMsg")
+                if (autoMsg.startsWith("AUTO_FAIL")) {
+                    val errTxt = autoMsg.removePrefix("AUTO_FAIL").trim()
+                    alertError = "❌ 后台${tag}备份失败\n$errTxt"
+                    UploadNotifier.showDone(ctx, "ST ${tag}备份失败", errTxt.take(80), isError = true)
+                } else {
+                    val okTxt = autoMsg.removePrefix("AUTO_OK").trim()
+                    recordSuccess("${tag}备份")
+                    alertSuccess = "✅ 后台${tag}备份已完成\n$okTxt"
+                    UploadNotifier.showDone(ctx, "ST ${tag}备份成功", okTxt.take(80), isError = false)
+                }
             }
         }
     }
@@ -198,12 +212,16 @@ fun BackupScreen(
             stDir = stDir.trim(),
             backupDir = normDir,
             mode = mode,
+            localMode = localMode,
             useGitPush = useGitPush,
             scheduleLocalOnly = scheduleLocalOnly,
             scheduleMode = scheduleMode,
+            keepLocalSecrets = keepLocalSecrets,
             keepRemote = keepRemoteStr.toIntOrNull() ?: 5,
+            keepGitCommits = (keepGitStr.toIntOrNull() ?: 10).coerceIn(1, 50),
             keepLocal = keepLocalStr.toIntOrNull() ?: 10,
-            minutes = (minutesStr.toIntOrNull() ?: 1440).coerceAtLeast(15)
+            minutes = (minutesStr.toIntOrNull() ?: 1440).coerceAtLeast(15),
+            localMinutes = (localMinutesStr.toIntOrNull() ?: 60).coerceAtLeast(15)
         )
         status = "配置已保存"
         return normDir
@@ -253,7 +271,7 @@ fun BackupScreen(
                 val commits = withContext(Dispatchers.IO) {
                     if (repoUrl.isNotBlank() && token.isNotBlank()) {
                         try {
-                            GitHubApi.listGitCommits(repoUrl, branch, token)
+                            GitHubApi.listGitCommits(repoUrl, branch, token, (keepGitStr.toIntOrNull() ?: 10).coerceIn(1, 50))
                         } catch (e: Exception) {
                             appendLog("Git 记录读取失败: ${e.message}")
                             emptyList()
@@ -493,14 +511,17 @@ fun BackupScreen(
 
                 val chunkMb = Prefs.chunkSizeMb(ctx)
                 val splitBytes = chunkMb * 1024L * 1024L
+                val effectiveMode = if (canUpload) mode else localMode
+                val localKeepSec = !canUpload && keepLocalSecrets
 
                 withContext(Dispatchers.IO) {
                     ScriptGen.writePackScript(
                         outDir = outDir,
                         stDir = stDir.trim(),
-                        mode = mode,
+                        mode = effectiveMode,
                         needSplit = canUpload,
-                        splitBytes = splitBytes
+                        splitBytes = splitBytes,
+                        keepSecrets = localKeepSec
                     )
                 }
 
@@ -977,8 +998,10 @@ fun BackupScreen(
         }
     }
 
-    fun setSchedule() {
+    fun setSchedule(localOnly: Boolean) {
         if (busy) return
+        val targetMode = if (localOnly) localMode else mode
+        val typeLabel = if (localOnly) "本地" else "云端"
         scope.launch {
             busy = true
             try {
@@ -989,7 +1012,11 @@ fun BackupScreen(
                 val normDir = saveConfig()
                 val outDir = File(normDir)
                 if (!outDir.exists()) outDir.mkdirs()
-                val minutes = (minutesStr.toIntOrNull() ?: 1440).coerceAtLeast(15)
+                val minutes = if (localOnly) {
+                    (localMinutesStr.toIntOrNull() ?: 60).coerceAtLeast(15)
+                } else {
+                    (minutesStr.toIntOrNull() ?: 1440).coerceAtLeast(15)
+                }
                 val keepRemote = keepRemoteStr.toIntOrNull() ?: 5
                 val keepLocal = keepLocalStr.toIntOrNull() ?: 10
 
@@ -997,50 +1024,63 @@ fun BackupScreen(
                     ScriptGen.writeAutoScripts(
                         outDir = outDir,
                         stDir = stDir.trim(),
-                        mode = scheduleMode,
-                        repoUrl = if (scheduleLocalOnly) "" else repoUrl.trim(),
+                        mode = targetMode,
+                        repoUrl = if (localOnly) "" else repoUrl.trim(),
                         branch = branch.trim().ifBlank { "main" },
-                        token = if (scheduleLocalOnly) "" else token.trim(),
+                        token = if (localOnly) "" else token.trim(),
                         keepRemote = keepRemote,
                         keepLocal = keepLocal,
-                        useGitPush = useGitPush
+                        useGitPush = useGitPush,
+                        keepLocalSecrets = localOnly && keepLocalSecrets
                     )
                 }
 
-                val done = File(outDir, "schedule_done.txt")
+                val jobId = if (localOnly) 1002 else 1001
+                val scriptName = if (localOnly) ".st_auto_local.sh" else ".st_auto_cloud.sh"
+                val done = File(outDir, if (localOnly) "schedule_done_local.txt" else "schedule_done_cloud.txt")
                 done.delete()
                 val ms = minutes * 60L * 1000L
                 val autoSrc = File(outDir, "run_auto.sh").absolutePath
                 val jsSrc = File(outDir, "upload_clean.js").absolutePath
                 val outDone = done.absolutePath
 
-                val schedLog = File(outDir, "schedule_run.log")
+                val schedLog = File(outDir, if (localOnly) "schedule_run_local.log" else "schedule_run_cloud.log")
                 schedLog.delete()
+                val copyJsBlock = if (localOnly) {
+                    "rm -f ${shellQuote(jsSrc)}"
+                } else {
+                    """
+                    cp ${shellQuote(jsSrc)} "${'$'}HOME/.st_auto_upload.js"
+                    chmod 700 "${'$'}HOME/.st_auto_upload.js"
+                    rm -f ${shellQuote(jsSrc)}
+                    """.trimIndent()
+                }
                 val cmd = """
                     exec > ${shellQuote(schedLog.absolutePath)} 2>&1
                     if ! command -v termux-job-scheduler >/dev/null 2>&1; then
                       echo "MISSING_TERMUX_API" > ${shellQuote(outDone)}
                       exit 0
                     fi
-                    cp ${shellQuote(autoSrc)} "${'$'}HOME/.st_auto.sh"
-                    cp ${shellQuote(jsSrc)} "${'$'}HOME/.st_auto_upload.js"
-                    chmod 700 "${'$'}HOME/.st_auto.sh" "${'$'}HOME/.st_auto_upload.js"
-                    rm -f ${shellQuote(autoSrc)} ${shellQuote(jsSrc)}
-                    timeout 10 termux-job-scheduler --cancel --job-id 1001 >/dev/null 2>&1 || true
-                    if ! timeout 12 termux-job-scheduler -s "${'$'}HOME/.st_auto.sh" --job-id 1001 --period-ms $ms --network any --battery-not-low false --persisted true; then
+                    cp ${shellQuote(autoSrc)} "${'$'}HOME/$scriptName"
+                    chmod 700 "${'$'}HOME/$scriptName"
+                    rm -f ${shellQuote(autoSrc)}
+                    $copyJsBlock
+                    timeout 10 termux-job-scheduler --cancel --job-id $jobId >/dev/null 2>&1 || true
+                    if ! timeout 12 termux-job-scheduler -s "${'$'}HOME/$scriptName" --job-id $jobId --period-ms $ms --network any --battery-not-low false --persisted true; then
                       echo "SCHED_FAIL" > ${shellQuote(outDone)}
                       exit 0
                     fi
                     echo SCHEDULE_OK > ${shellQuote(outDone)}
                 """.trimIndent()
 
-                scheduleMsg = "正在设置每 $minutes 分钟定时备份..."
+                val settingTxt = "正在设置每 $minutes 分钟${typeLabel}定时备份..."
+                if (localOnly) localScheduleMsg = settingTxt else cloudScheduleMsg = settingTxt
                 TermuxRunner.runBash(ctx, cmd)
-                status = "正在设置每 $minutes 分钟定时备份..."
+                status = settingTxt
                 val ok = waitForFile(done, 30000L)
                 if (!ok) {
                     val tail = withContext(Dispatchers.IO) { if (schedLog.exists()) schedLog.readText().takeLast(300) else "" }
-                    throw RuntimeException("设置定时任务超时。\n请先在 Termux 里运行 termux-job-scheduler -p 测试是否卡住。\n日志：$tail")
+                    throw RuntimeException("设置${typeLabel}定时任务超时。\n请先在 Termux 里运行 termux-job-scheduler -p 测试是否卡住。\n日志：$tail")
                 }
                 val doneText = withContext(Dispatchers.IO) { done.readText().trim() }
                 if (doneText.contains("MISSING_TERMUX_API")) {
@@ -1050,17 +1090,17 @@ fun BackupScreen(
                     val tail = withContext(Dispatchers.IO) { if (schedLog.exists()) schedLog.readText().takeLast(400) else "" }
                     throw RuntimeException("termux-job-scheduler 执行失败或卡住。\n请确认：\n1. Termux 与 Termux:API 来自同一安装渠道（同为 GitHub 或同为 F-Droid）；\n2. 已给 Termux:API 开启自启动和无限制后台权限。\n详情：$tail")
                 }
-                val modeTag = if (scheduleLocalOnly) "仅本地" else "同步云端"
-                val modeName = when (scheduleMode) { "core" -> "核心聊天"; "slim" -> "精简"; else -> "完整" }
-                status = "✅ 已开启每 $minutes 分钟自动备份（$modeTag · $modeName）"
-                scheduleMsg = status
+                val modeName = when (targetMode) { "core" -> "核心聊天"; "slim" -> "精简"; else -> "完整" }
+                status = "✅ 已开启每 $minutes 分钟${typeLabel}自动备份（$modeName）"
+                if (localOnly) localScheduleMsg = status else cloudScheduleMsg = status
                 Toast.makeText(ctx, status, Toast.LENGTH_SHORT).show()
-                UploadNotifier.showDone(ctx, "ST 定时备份已开启", "每 $minutes 分钟（$modeTag · $modeName）", isError = false)
+                UploadNotifier.showDone(ctx, "ST ${typeLabel}定时备份已开启", "每 $minutes 分钟（$modeName）", isError = false)
                 appendLog(status)
             } catch (e: Exception) {
-                scheduleMsg = "❌ ${e.message?.lineSequence()?.firstOrNull() ?: "设置失败"}"
-                UploadNotifier.showDone(ctx, "ST 定时设置失败", e.message?.take(80) ?: "失败", isError = true)
-                showFailure("设置定时备份", e)
+                val errMsg = "❌ ${e.message?.lineSequence()?.firstOrNull() ?: "设置失败"}"
+                if (localOnly) localScheduleMsg = errMsg else cloudScheduleMsg = errMsg
+                UploadNotifier.showDone(ctx, "ST ${typeLabel}定时设置失败", e.message?.take(80) ?: "失败", isError = true)
+                showFailure("设置${typeLabel}定时备份", e)
             } finally {
                 uploadProgress = null
                 busy = false
@@ -1068,31 +1108,36 @@ fun BackupScreen(
         }
     }
 
-    fun cancelSchedule() {
+    fun cancelSchedule(localOnly: Boolean) {
+        val typeLabel = if (localOnly) "本地" else "云端"
         scope.launch {
             try {
                 val normDir = saveConfig()
                 val outDir = File(normDir)
                 if (!outDir.exists()) outDir.mkdirs()
-                val done = File(outDir, "schedule_done.txt")
+                val jobId = if (localOnly) 1002 else 1001
+                val scriptName = if (localOnly) ".st_auto_local.sh" else ".st_auto_cloud.sh"
+                val done = File(outDir, if (localOnly) "schedule_done_local.txt" else "schedule_done_cloud.txt")
                 done.delete()
                 val outDone = done.absolutePath
+                val extraRm = if (localOnly) "" else " \"${'$'}HOME/.st_auto_upload.js\""
                 val cmd = """
-                    termux-job-scheduler --cancel --job-id 1001 >/dev/null 2>&1 || true
-                    rm -f "${'$'}HOME/.st_auto.sh" "${'$'}HOME/.st_auto_upload.js"
+                    termux-job-scheduler --cancel --job-id $jobId >/dev/null 2>&1 || true
+                    rm -f "${'$'}HOME/$scriptName"$extraRm
                     echo UNSCHEDULE_OK > ${shellQuote(outDone)}
                 """.trimIndent()
                 TermuxRunner.runBash(ctx, cmd)
-                status = "正在取消定时任务..."
+                status = "正在取消${typeLabel}定时任务..."
                 val ok = waitForFile(done, 15000L)
-                if (!ok) throw RuntimeException("取消定时超时，请检查 Termux 是否正常。")
-                status = "✅ 已取消定时备份"
-                scheduleMsg = status
+                if (!ok) throw RuntimeException("取消${typeLabel}定时超时，请检查 Termux 是否正常。")
+                status = "✅ 已取消${typeLabel}定时备份"
+                if (localOnly) localScheduleMsg = status else cloudScheduleMsg = status
                 Toast.makeText(ctx, status, Toast.LENGTH_SHORT).show()
                 appendLog(status)
             } catch (e: Exception) {
-                scheduleMsg = "❌ ${e.message?.lineSequence()?.firstOrNull() ?: "取消失败"}"
-                showFailure("取消定时备份", e)
+                val errMsg = "❌ ${e.message?.lineSequence()?.firstOrNull() ?: "取消失败"}"
+                if (localOnly) localScheduleMsg = errMsg else cloudScheduleMsg = errMsg
+                showFailure("取消${typeLabel}定时备份", e)
             }
         }
     }
@@ -1138,8 +1183,9 @@ fun BackupScreen(
             kotlinx.coroutines.delay(5000L)
             if (!busy) {
                 val norm = normalizeBackupDir(backupDir)
-                val autoStatusFile = File(norm, "auto_status.txt")
-                if (autoStatusFile.exists()) {
+                val hasStatus = listOf("auto_status_cloud.txt", "auto_status_local.txt", "auto_status.txt")
+                    .any { File(norm, it).exists() }
+                if (hasStatus) {
                     checkAutoStatus(norm)
                     localFiles = withContext(Dispatchers.IO) { listLocalBackups(norm) }
                 }
@@ -1448,6 +1494,7 @@ fun BackupScreen(
                             uploadProgressInfo = uploadProgressInfo,
                             githubConfigured = githubConfigured,
                             useGitPush = useGitPush,
+                            keepLocalSecrets = keepLocalSecrets,
                             backupDirLabel = normalizeBackupDir(backupDir),
                             localFiles = localFiles,
                             remoteGroups = remoteGroups,
@@ -1483,25 +1530,32 @@ fun BackupScreen(
                     TabPage.SETTINGS -> SettingsTab(
                         mode = mode,
                         onModeChange = { mode = it },
+                        localMode = localMode,
+                        onLocalModeChange = { localMode = it },
                         useGitPush = useGitPush,
                         onUseGitPushChange = { useGitPush = it },
+                        keepLocalSecrets = keepLocalSecrets,
+                        onKeepLocalSecretsChange = { keepLocalSecrets = it },
                         keepLocalStr = keepLocalStr,
                         onKeepLocalChange = { keepLocalStr = it },
                         keepRemoteStr = keepRemoteStr,
                         onKeepRemoteChange = { keepRemoteStr = it },
+                        keepGitStr = keepGitStr,
+                        onKeepGitChange = { keepGitStr = it.filter { ch -> ch.isDigit() } },
                         minutesStr = minutesStr,
                         onMinutesChange = { minutesStr = it.filter { ch -> ch.isDigit() } },
-                        scheduleLocalOnly = scheduleLocalOnly,
-                        onScheduleLocalOnlyChange = { scheduleLocalOnly = it },
-                        scheduleMode = scheduleMode,
-                        onScheduleModeChange = { scheduleMode = it },
-                        scheduleMsg = scheduleMsg,
+                        localMinutesStr = localMinutesStr,
+                        onLocalMinutesChange = { localMinutesStr = it.filter { ch -> ch.isDigit() } },
+                        cloudScheduleMsg = cloudScheduleMsg,
+                        localScheduleMsg = localScheduleMsg,
                         termuxChannelStatus = remember(currentTab) { checkTermuxApiChannel(ctx) },
                         busy = busy,
                         logs = logs,
                         onSave = { saveConfig() },
-                        onSetSchedule = { setSchedule() },
-                        onCancelSchedule = { cancelSchedule() },
+                        onSetCloudSchedule = { setSchedule(localOnly = false) },
+                        onCancelCloudSchedule = { cancelSchedule(localOnly = false) },
+                        onSetLocalSchedule = { setSchedule(localOnly = true) },
+                        onCancelLocalSchedule = { cancelSchedule(localOnly = true) },
                         onClearLogs = {
                             logs = emptyList()
                             LogStore.save(ctx, emptyList())

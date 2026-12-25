@@ -41,23 +41,9 @@ object TermuxRunner {
 /* ---------------- 脚本生成 ---------------- */
 
 object ScriptGen {
-    private fun buildSyncBlock(targetDir: String): String = """
-mkdir -p "$targetDir/data" "$targetDir/public"
-EXCLUDES=(--exclude='*.log' --exclude='.git/' --exclude='node_modules/' --exclude='cache/' --exclude='tmp/' --exclude='*.tmp' --exclude='*.zip' --exclude='secrets.json' --exclude='secrets*.json')
-if [ "${'$'}MODE" = "slim" ] || [ "${'$'}MODE" = "core" ]; then
-  EXCLUDES+=(--exclude='*.mp4' --exclude='*.mkv' --exclude='*.mov' --exclude='*.webm' --exclude='*.mp3' --exclude='*.wav' --exclude='*.ogg' --exclude='*.flac' --exclude='*.m4a' --exclude='vectors/' --exclude='vector/' --exclude='embeddings/' --exclude='user/files/' --exclude='files/')
-fi
-if [ "${'$'}MODE" = "core" ]; then
-  EXCLUDES+=(--exclude='backgrounds/' --exclude='user/images/' --exclude='assets/' --exclude='thumbnails/' --exclude='User Avatars/' --exclude='backups/')
-fi
-if command -v rsync >/dev/null 2>&1; then
-  rsync -a --delete "${'$'}{EXCLUDES[@]}" "${'$'}ST_DIR/data/" "$targetDir/data/"
-else
-  rm -rf "$targetDir/data"
-  mkdir -p "$targetDir/data"
-  cp -a "${'$'}ST_DIR/data/." "$targetDir/data/"
-fi
-[ -f "${'$'}ST_DIR/config.yaml" ] && cp -f "${'$'}ST_DIR/config.yaml" "$targetDir/config.yaml" || true
+    private fun buildSyncBlock(targetDir: String, keepSecrets: Boolean = false): String {
+        val secretExcludes = if (keepSecrets) "" else " --exclude='secrets.json' --exclude='secrets*.json'"
+        val scrubBlock = if (keepSecrets) "" else """
 # 脱敏备份副本中的插件/柏宝书副 API 密钥（仅处理备份副本，不影响原酒馆文件）
 if [ -d "$targetDir/data" ]; then
   if command -v python3 >/dev/null 2>&1; then
@@ -102,6 +88,25 @@ PYEOF
     done
   fi
 fi
+""".trimIndent()
+        return """
+mkdir -p "$targetDir/data" "$targetDir/public"
+EXCLUDES=(--exclude='*.log' --exclude='.git/' --exclude='node_modules/' --exclude='cache/' --exclude='tmp/' --exclude='*.tmp' --exclude='*.zip'$secretExcludes)
+if [ "${'$'}MODE" = "slim" ] || [ "${'$'}MODE" = "core" ]; then
+  EXCLUDES+=(--exclude='*.mp4' --exclude='*.mkv' --exclude='*.mov' --exclude='*.webm' --exclude='*.mp3' --exclude='*.wav' --exclude='*.ogg' --exclude='*.flac' --exclude='*.m4a' --exclude='vectors/' --exclude='vector/' --exclude='embeddings/' --exclude='user/files/' --exclude='files/')
+fi
+if [ "${'$'}MODE" = "core" ]; then
+  EXCLUDES+=(--exclude='backgrounds/' --exclude='user/images/' --exclude='assets/' --exclude='thumbnails/' --exclude='User Avatars/' --exclude='backups/')
+fi
+if command -v rsync >/dev/null 2>&1; then
+  rsync -a --delete "${'$'}{EXCLUDES[@]}" "${'$'}ST_DIR/data/" "$targetDir/data/"
+else
+  rm -rf "$targetDir/data"
+  mkdir -p "$targetDir/data"
+  cp -a "${'$'}ST_DIR/data/." "$targetDir/data/"
+fi
+[ -f "${'$'}ST_DIR/config.yaml" ] && cp -f "${'$'}ST_DIR/config.yaml" "$targetDir/config.yaml" || true
+$scrubBlock
 if [ "${'$'}MODE" != "core" ]; then
   for sub in themes css scripts; do
     if [ -d "${'$'}ST_DIR/public/${'$'}sub" ]; then
@@ -126,13 +131,15 @@ else
   rm -rf "$targetDir/public" "$targetDir/plugins"
 fi
 """.trimIndent()
+    }
 
     fun writePackScript(
         outDir: File,
         stDir: String,
         mode: String,
         needSplit: Boolean,
-        splitBytes: Long = 31457280L
+        splitBytes: Long = 31457280L,
+        keepSecrets: Boolean = false
     ) {
         outDir.mkdirs()
         val splitBlock = if (needSplit) {
@@ -175,7 +182,7 @@ MODE=${shellQuote(mode)}
 TMP="${'$'}HOME/.st_app_pack_tmp"
 rm -rf "${'$'}TMP"
 echo "15|正在整理文件与排除缓存..." > "${'$'}PROG_FILE"
-${buildSyncBlock("${'$'}TMP")}
+${buildSyncBlock("${'$'}TMP", keepSecrets = keepSecrets && !needSplit)}
 echo "55|文件同步完成，正在压缩生成 zip..." > "${'$'}PROG_FILE"
 TS=${'$'}(date '+%Y%m%d_%H%M%S')
 ZIP_NAME="st_backup_${'$'}{TS}.zip"
@@ -540,7 +547,8 @@ echo "GIT_DEL_OK ${'$'}SHA" > "${'$'}DONE_FILE"
         keepRemote: Int,
         keepLocal: Int,
         splitBytes: Long = 31457280L,
-        useGitPush: Boolean = true
+        useGitPush: Boolean = true,
+        keepLocalSecrets: Boolean = false
     ) {
         outDir.mkdirs()
         val canCloud = repoUrl.isNotBlank() && token.isNotBlank()
@@ -585,7 +593,7 @@ export PATH=/data/data/com.termux/files/usr/bin:${'$'}PATH
 OUT_DIR=${shellQuote(outDir.absolutePath)}
 mkdir -p "${'$'}OUT_DIR"
 exec >> "${'$'}OUT_DIR/auto_run.log" 2>&1
-STATUS_FILE="${'$'}OUT_DIR/auto_status.txt"
+STATUS_FILE="${'$'}OUT_DIR/auto_status_cloud.txt"
 set -euo pipefail
 trap 'code=${'$'}?; msg="定时 Git 同步失败(退出码 ${'$'}code)"; echo "AUTO_FAIL ${'$'}(date "+%m-%d %H:%M:%S") ${'$'}msg" > "${'$'}STATUS_FILE"; command -v termux-notification >/dev/null 2>&1 && termux-notification --title "ST 定时备份失败" --content "${'$'}msg" || true' ERR
 ST_DIR=${shellQuote(stDir)}
@@ -631,14 +639,14 @@ export PATH=/data/data/com.termux/files/usr/bin:${'$'}PATH
 OUT_DIR=${shellQuote(outDir.absolutePath)}
 mkdir -p "${'$'}OUT_DIR"
 exec >> "${'$'}OUT_DIR/auto_run.log" 2>&1
-STATUS_FILE="${'$'}OUT_DIR/auto_status.txt"
+STATUS_FILE="${'$'}OUT_DIR/auto_status_cloud.txt"
 set -euo pipefail
 trap 'code=${'$'}?; msg="定时打包上传失败(退出码 ${'$'}code)"; echo "AUTO_FAIL ${'$'}(date "+%m-%d %H:%M:%S") ${'$'}msg" > "${'$'}STATUS_FILE"; command -v termux-notification >/dev/null 2>&1 && termux-notification --title "ST 定时备份失败" --content "${'$'}msg" || true' ERR
 ST_DIR=${shellQuote(stDir)}
 MODE=${shellQuote(mode)}
-TMP="${'$'}HOME/.st_app_pack_tmp"
+TMP="${'$'}HOME/.st_app_pack_tmp_cloud"
 rm -rf "${'$'}TMP"
-${buildSyncBlock("${'$'}TMP")}
+${buildSyncBlock("${'$'}TMP", keepSecrets = false)}
 TS=${'$'}(date '+%Y%m%d_%H%M%S')
 ZIP_NAME="st_backup_${'$'}{TS}.zip"
 ZIP_PATH="${'$'}OUT_DIR/${'$'}ZIP_NAME"
@@ -660,14 +668,14 @@ export PATH=/data/data/com.termux/files/usr/bin:${'$'}PATH
 OUT_DIR=${shellQuote(outDir.absolutePath)}
 mkdir -p "${'$'}OUT_DIR"
 exec >> "${'$'}OUT_DIR/auto_run.log" 2>&1
-STATUS_FILE="${'$'}OUT_DIR/auto_status.txt"
+STATUS_FILE="${'$'}OUT_DIR/auto_status_local.txt"
 set -euo pipefail
 trap 'code=${'$'}?; msg="定时本地打包失败(退出码 ${'$'}code)"; echo "AUTO_FAIL ${'$'}(date "+%m-%d %H:%M:%S") ${'$'}msg" > "${'$'}STATUS_FILE"; command -v termux-notification >/dev/null 2>&1 && termux-notification --title "ST 定时备份失败" --content "${'$'}msg" || true' ERR
 ST_DIR=${shellQuote(stDir)}
 MODE=${shellQuote(mode)}
-TMP="${'$'}HOME/.st_app_pack_tmp"
+TMP="${'$'}HOME/.st_app_pack_tmp_local"
 rm -rf "${'$'}TMP"
-${buildSyncBlock("${'$'}TMP")}
+${buildSyncBlock("${'$'}TMP", keepSecrets = keepLocalSecrets)}
 TS=${'$'}(date '+%Y%m%d_%H%M%S')
 ZIP_NAME="st_backup_${'$'}{TS}.zip"
 ZIP_PATH="${'$'}OUT_DIR/${'$'}ZIP_NAME"
