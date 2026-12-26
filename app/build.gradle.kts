@@ -13,8 +13,8 @@ android {
         applicationId = "com.example.stbackup"
         minSdk = 24
         targetSdk = 37
-        versionCode = 1
-        versionName = "1.1.1"
+        versionCode = 3
+        versionName = "1.3.1"
     }
 
     buildTypes {

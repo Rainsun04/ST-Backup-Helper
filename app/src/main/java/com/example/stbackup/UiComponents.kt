@@ -83,6 +83,26 @@ fun TabVectorIcon(tab: TabPage, color: Color, bgColor: Color) {
                 }
             }
 
+            TabPage.DETAILS -> {
+                val doc = Path().apply {
+                    moveTo(w * 0.22f, h * 0.16f)
+                    lineTo(w * 0.78f, h * 0.16f)
+                    lineTo(w * 0.78f, h * 0.84f)
+                    lineTo(w * 0.22f, h * 0.84f)
+                    close()
+                }
+                drawPath(doc, color, style = stroke)
+                listOf(0.36f to 0.64f, 0.52f to 0.54f, 0.68f to 0.68f).forEach { (y, endX) ->
+                    drawLine(
+                        color = color,
+                        start = Offset(w * 0.34f, h * y),
+                        end = Offset(w * endX, h * y),
+                        strokeWidth = strokeWidth * 0.9f,
+                        cap = StrokeCap.Round
+                    )
+                }
+            }
+
             TabPage.SETTINGS -> {
                 val ys = listOf(0.26f, 0.50f, 0.74f)
                 val knobs = listOf(0.66f, 0.38f, 0.62f)

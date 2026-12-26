@@ -62,6 +62,7 @@ data class BackupGroup(
 enum class TabPage(val title: String) {
     CONFIG("配置"),
     BACKUPS("备份"),
+    DETAILS("详情"),
     SETTINGS("设置")
 }
 
@@ -530,6 +531,16 @@ fun formatTimeAgo(timeMs: Long): String {
     }
     val fmt = SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()).format(Date(timeMs))
     return "$fmt（$ago）"
+}
+
+fun formatBytes(bytes: Long): String {
+    if (bytes < 1024L) return "$bytes B"
+    val kb = bytes / 1024.0
+    if (kb < 1024.0) return String.format(Locale.getDefault(), "%.1f KB", kb)
+    val mb = kb / 1024.0
+    if (mb < 1024.0) return String.format(Locale.getDefault(), "%.2f MB", mb)
+    val gb = mb / 1024.0
+    return String.format(Locale.getDefault(), "%.2f GB", gb)
 }
 
 fun isNewerVersion(remoteTag: String, localVersion: String): Boolean {

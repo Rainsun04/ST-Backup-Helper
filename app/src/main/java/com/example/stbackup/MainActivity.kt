@@ -143,6 +143,8 @@ fun BackupScreen(
     var latestRelease by remember { mutableStateOf<AppReleaseInfo?>(null) }
     var checkingUpdate by remember { mutableStateOf(false) }
     var updateMsg by remember { mutableStateOf<String?>(null) }
+    var stScanStats by remember { mutableStateOf<Map<String, StDirItemStat>>(emptyMap()) }
+    var scanningSt by remember { mutableStateOf(false) }
 
     val githubConfigured = repoUrl.isNotBlank() && token.isNotBlank()
 
@@ -197,6 +199,119 @@ fun BackupScreen(
                     alertSuccess = "✅ 后台${tag}备份已完成\n$okTxt"
                     UploadNotifier.showDone(ctx, "ST ${tag}备份成功", okTxt.take(80), isError = false)
                 }
+            }
+        }
+    }
+
+    fun scanStDir() {
+        if (scanningSt) return
+        scope.launch {
+            scanningSt = true
+            try {
+                refreshPermissions()
+                if (!hasStoragePermission(ctx)) {
+                    throw RuntimeException("未授予“所有文件访问权限”，无法读取扫描结果。")
+                }
+                val normDir = normalizeBackupDir(backupDir)
+                val outDir = File(normDir)
+                if (!outDir.exists()) outDir.mkdirs()
+                val scanFile = File(outDir, "st_scan.txt")
+                scanFile.delete()
+                val stPath = stDir.trim()
+                val pyScript = """
+                    import os, sys
+                    st_dir, out_file = sys.argv[1], sys.argv[2]
+                    stats = {k: [0, 0] for k in ["chats", "characters", "worlds", "settings", "config", "images", "public", "vectors", "media"]}
+                    media_exts = {".mp4", ".mkv", ".mov", ".webm", ".mp3", ".wav", ".ogg", ".flac", ".m4a"}
+                    skip_dirs = {".git", "node_modules", "cache", "tmp"}
+                    cfg = os.path.join(st_dir, "config.yaml")
+                    if os.path.isfile(cfg):
+                        stats["config"][0] += os.path.getsize(cfg)
+                        stats["config"][1] += 1
+                    data_dir = os.path.join(st_dir, "data")
+                    if os.path.isdir(data_dir):
+                        for root, dirs, files in os.walk(data_dir):
+                            dirs[:] = [d for d in dirs if d not in skip_dirs]
+                            rel = os.path.relpath(root, data_dir).replace("\\", "/").lower()
+                            parts = rel.split("/")
+                            for fn in files:
+                                fp = os.path.join(root, fn)
+                                try:
+                                    sz = os.path.getsize(fp)
+                                except Exception:
+                                    sz = 0
+                                ext = os.path.splitext(fn)[1].lower()
+                                if fn.lower().endswith(".log") or fn.lower().endswith(".tmp") or fn.lower().endswith(".zip"):
+                                    continue
+                                if ext in media_exts:
+                                    k = "media"
+                                elif any(p in ("vectors", "vector", "embeddings") for p in parts) or "/user/files" in ("/" + rel) or "files" in parts:
+                                    k = "vectors"
+                                elif any(p in ("backgrounds", "assets", "thumbnails", "user avatars", "backups") for p in parts) or "/user/images" in ("/" + rel):
+                                    k = "images"
+                                elif "chats" in parts:
+                                    k = "chats"
+                                elif "characters" in parts:
+                                    k = "characters"
+                                elif "worlds" in parts:
+                                    k = "worlds"
+                                else:
+                                    k = "settings"
+                                stats[k][0] += sz
+                                stats[k][1] += 1
+                    for sub in ("themes", "css", "scripts"):
+                        pdir = os.path.join(st_dir, "public", sub)
+                        if os.path.isdir(pdir):
+                            for root, dirs, files in os.walk(pdir):
+                                dirs[:] = [d for d in dirs if d not in skip_dirs]
+                                for fn in files:
+                                    fp = os.path.join(root, fn)
+                                    try:
+                                        sz = os.path.getsize(fp)
+                                    except Exception:
+                                        sz = 0
+                                    ext = os.path.splitext(fn)[1].lower()
+                                    k = "media" if ext in media_exts else "public"
+                                    stats[k][0] += sz
+                                    stats[k][1] += 1
+                    with open(out_file, "w", encoding="utf-8") as f:
+                        for k, (b, c) in stats.items():
+                            f.write(f"{k}|{b}|{c}\n")
+                """.trimIndent()
+                val cmd = """
+                    ST_DIR=${shellQuote(stPath)}
+                    OUT_FILE=${shellQuote(scanFile.absolutePath)}
+                    if command -v python3 >/dev/null 2>&1; then
+                      python3 - "${'$'}ST_DIR" "${'$'}OUT_FILE" <<'PYEOF'
+$pyScript
+PYEOF
+                    else
+                      echo "NO_PYTHON" > "${'$'}OUT_FILE"
+                    fi
+                """.trimIndent()
+                TermuxRunner.runBash(ctx, cmd)
+                val ok = waitForFile(scanFile, 20000L)
+                if (!ok) throw RuntimeException("扫描酒馆目录超时，请确认 Termux 后台未被清理。")
+                val lines = withContext(Dispatchers.IO) { scanFile.readLines() }
+                if (lines.any { it.contains("NO_PYTHON") }) {
+                    throw RuntimeException("Termux 未安装 python3，无法扫描。\n请先在 Termux 运行：pkg install -y python")
+                }
+                val parsed = mutableMapOf<String, StDirItemStat>()
+                lines.forEach { line ->
+                    val segs = line.trim().split("|")
+                    if (segs.size == 3) {
+                        val k = segs[0]
+                        val bytes = segs[1].toLongOrNull() ?: 0L
+                        val cnt = segs[2].toIntOrNull() ?: 0
+                        parsed[k] = StDirItemStat(key = k, label = k, pathHint = "", desc = "", bytes = bytes, fileCount = cnt)
+                    }
+                }
+                stScanStats = parsed
+                appendLog("已扫描酒馆目录实际体积")
+            } catch (e: Exception) {
+                showFailure("扫描酒馆目录", e)
+            } finally {
+                scanningSt = false
             }
         }
     }
@@ -1376,6 +1491,7 @@ fun BackupScreen(
                         text = when (currentTab) {
                             TabPage.CONFIG -> "⚙️ 配置"
                             TabPage.BACKUPS -> "📦 备份"
+                            TabPage.DETAILS -> "📊 详情"
                             TabPage.SETTINGS -> "🛠 设置"
                         },
                         fontSize = 20.sp,
@@ -1526,6 +1642,21 @@ fun BackupScreen(
                             onDeleteGitCommit = { pendingDeleteGitCommit = it }
                         )
                     }
+
+                    TabPage.DETAILS -> DetailsTab(
+                        defaultMode = mode,
+                        defaultKeepLocalSecrets = keepLocalSecrets,
+                        localFiles = localFiles,
+                        scanStats = stScanStats,
+                        scanningSt = scanningSt,
+                        onScanStDir = { scanStDir() },
+                        onRefreshLocalFiles = {
+                            scope.launch {
+                                val norm = normalizeBackupDir(backupDir)
+                                localFiles = withContext(Dispatchers.IO) { listLocalBackups(norm) }
+                            }
+                        }
+                    )
 
                     TabPage.SETTINGS -> SettingsTab(
                         mode = mode,
